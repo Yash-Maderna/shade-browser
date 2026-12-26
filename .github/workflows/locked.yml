@@ -1,0 +1,47 @@
+# Builds from a locked bundle. Started by hand only. The key exists only on this machine and only for this run.
+name: Locked build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: locked-build
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Make a key
+        run: |
+          umask 077; mkdir "$RUNNER_TEMP/k" "$RUNNER_TEMP/public"
+          openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=run -keyout "$RUNNER_TEMP/k/key.pem" -out "$RUNNER_TEMP/public/run.pem" 2> /dev/null
+      - uses: actions/upload-artifact@v4
+        with: { name: key, path: '${{ runner.temp }}/public/run.pem', retention-days: 1 }
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a; sudo fallocate -l 20G /swap; sudo chmod 600 /swap; sudo mkswap /swap > /dev/null; sudo swapon /swap
+      - name: Wait for the bundle
+        env: { BRANCH: 'bundle-${{ github.run_id }}' }
+        run: |
+          cd "$RUNNER_TEMP"
+          for i in $(seq 90); do
+            git clone -q --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY" in 2> /dev/null && break; sleep 10
+          done
+          openssl cms -decrypt -binary -inform DER -in in/bundle.cms -inkey k/key.pem -recip public/run.pem -out bundle.tar 2> /dev/null || { echo "no bundle"; exit 1; }
+          mkdir bundle; tar xf bundle.tar -C bundle; rm bundle.tar k/key.pem
+      - name: Build
+        run: |
+          cd "$RUNNER_TEMP"; export STEPS=$RUNNER_TEMP/steps; touch steps
+          tail -f steps & t=$!; code=0
+          bash bundle/source/github/build.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/out" > build.log 2>&1 || code=$?
+          sleep 2; kill $t; echo "ended with $code"; exit $code
+      - name: Lock the results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP"; mkdir -p out locked; [ -f build.log ] && cp build.log out/; [ -f bundle/way-back.pem ] || exit 0
+          tar cf out.tar -C out .
+          openssl cms -encrypt -binary -stream -aes-256-gcm -outform DER -in out.tar -out locked/out.cms -recip bundle/way-back.pem -keyopt rsa_padding_mode:oaep 2> /dev/null
+          rm -rf out out.tar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: locked, path: '${{ runner.temp }}/locked/out.cms', retention-days: 3, compression-level: 0, if-no-files-found: ignore }
