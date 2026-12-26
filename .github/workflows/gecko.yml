@@ -1,0 +1,64 @@
+# Builds plain Firefox from Mozilla's source, with Mozilla's own unofficial branding. Started by hand only.
+name: Gecko
+on:
+  workflow_dispatch:
+    inputs:
+      tag: { description: Mozilla's release tag, default: FIREFOX_162_0_2_RELEASE }
+permissions:
+  contents: read
+concurrency: gecko
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      TAG: ${{ inputs.tag }}
+      MOZBUILD_STATE_PATH: /home/runner/mozbuild
+    steps:
+      - name: Make room
+        run: |
+          [[ "$TAG" =~ ^FIREFOX_[0-9_]+(esr)?_RELEASE$ ]] || { echo "not a release tag"; exit 1; }
+          nproc; lscpu | grep 'Model name'; free -g | sed -n 2p
+          # Only GitHub's preinstalled tools, on a machine that is thrown away after this job
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          # The compile needs more memory than the machine has
+          sudo swapoff -a; sudo fallocate -l 20G /swap; sudo chmod 600 /swap; sudo mkswap /swap > /dev/null; sudo swapon /swap; free -g | tail -1
+          df -h / | tail -1
+      - name: Get the source
+        run: |
+          git clone -q --depth 1 --branch "$TAG" https://github.com/mozilla-firefox/firefox "$HOME/src" 2>&1 | tail -3
+          du -sh "$HOME/src"; df -h / | tail -1
+      - name: Get Mozilla's tools
+        working-directory: /home/runner/src
+        run: |
+          mkdir -p "$MOZBUILD_STATE_PATH"
+          ./mach --no-interactive bootstrap --application-choice browser > "$HOME/bootstrap.log" 2>&1 || { tail -40 "$HOME/bootstrap.log"; exit 1; }
+          tail -3 "$HOME/bootstrap.log"; df -h / | tail -1
+      - name: Build
+        working-directory: /home/runner/src
+        run: |
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          printf '%s\n' 'ac_add_options --enable-application=browser' 'ac_add_options --disable-debug' 'ac_add_options --enable-optimize' \
+            'ac_add_options --disable-debug-symbols' 'ac_add_options --disable-tests' 'ac_add_options --disable-crashreporter' 'ac_add_options --disable-updater' \
+            'ac_add_options --with-branding=browser/branding/unofficial' 'mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj' 'mk_add_options MOZ_PARALLEL_BUILD=3' > mozconfig
+          export MOZCONFIG="$PWD/mozconfig"; s=$(date +%s)
+          ( while sleep 300; do echo "$(( ($(date +%s)-s)/60 )) min: $(tail -1 "$HOME/build.log" | cut -c1-90) | free $(df --output=avail -h / | tail -1), memory $(free -g | awk '/Mem/{print $7}') GB, swap used $(free -g | awk '/Swap/{print $3}') GB, biggest: $(ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<5{printf "%s %.1f GB  ", $2, $1/1048576}')"; done ) & w=$!
+          c=0; ./mach build > "$HOME/build.log" 2>&1 || c=$?; kill $w
+          echo "build ended with $c after $(( ($(date +%s)-s)/60 )) minutes"; [ $c = 0 ] || { grep -nE 'error|Error' "$HOME/build.log" | head -20; tail -25 "$HOME/build.log"; exit 1; }
+          ./mach package > "$HOME/package.log" 2>&1 || { tail -25 "$HOME/package.log"; exit 1; }
+          ls -l obj/dist/*.tar.*; df -h / | tail -1
+      - name: Try it
+        run: |
+          mkdir "$HOME/try" && cd "$HOME/try" && tar xf "$(ls "$HOME"/src/obj/dist/*.en-US.linux*.tar.* | head -1)"
+          f=$(find . -maxdepth 2 -type f \( -name firefox -o -name firefox-bin \) | head -1); "$f" --version
+          echo '<body style="background:#fff;font:40px sans-serif">It draws a page' > p.html
+          timeout 60 "$f" --headless -no-remote -profile "$(mktemp -d)" --screenshot "$PWD/p.png" "file://$PWD/p.html" > /dev/null 2>&1 || true
+          file p.png; [ "$(stat -c %s p.png)" -gt 2000 ]
+      - name: Keep it
+        uses: actions/upload-artifact@v4
+        with:
+          name: gecko-linux
+          path: /home/runner/src/obj/dist/*.en-US.linux*.tar.*
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
