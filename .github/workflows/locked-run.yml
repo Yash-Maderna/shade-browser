@@ -1,0 +1,52 @@
+# Runs a locked bundle on up to three machines. Started by hand only. Each key exists only on its machine and only for this run.
+name: Locked run
+on:
+  workflow_dispatch:
+    inputs:
+      machines: { description: Numbers of the machines, default: '[1]' }
+permissions:
+  contents: read
+concurrency: locked-run
+jobs:
+  run:
+    name: machine ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: { machine: '${{ fromJSON(inputs.machines) }}' }
+    steps:
+      - name: Make a key
+        run: |
+          umask 077; mkdir "$RUNNER_TEMP/k" "$RUNNER_TEMP/public"
+          openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj "/CN=run-$RANDOM$RANDOM" -keyout "$RUNNER_TEMP/k/key.pem" -out "$RUNNER_TEMP/public/run.pem" 2> /dev/null
+      - uses: actions/upload-artifact@v4
+        with: { name: 'key-${{ matrix.machine }}', path: '${{ runner.temp }}/public/run.pem', retention-days: 1 }
+      - name: Wait for the bundle
+        env: { BRANCH: 'bundle-${{ github.run_id }}' }
+        run: |
+          cd "$RUNNER_TEMP"
+          for i in $(seq 120); do
+            git clone -q --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY" in 2> /dev/null && break; sleep 5
+          done
+          cat in/bundle.cms.* 2> /dev/null > bundle.cms || { echo "no bundle"; exit 1; }
+          openssl cms -decrypt -binary -inform DER -in bundle.cms -inkey k/key.pem -recip public/run.pem -out bundle.tar 2> /dev/null || { echo "no bundle"; exit 1; }
+          mkdir bundle; tar xf bundle.tar -C bundle; rm -rf bundle.tar bundle.cms in k
+      - name: Run it
+        env: { MACHINE: '${{ matrix.machine }}' }
+        run: |
+          cd "$RUNNER_TEMP"; mkdir out; echo begun
+          bash bundle/start.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/out" "$MACHINE" > run.log 2>&1 < /dev/null || true
+          echo ended
+      - name: Lock the results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP"; mkdir -p out locked; [ -f bundle/way-back.pem ] || exit 0
+          [ -f run.log ] && mv run.log out/machine.log
+          tar cf out.tar -C out . 2> /dev/null
+          openssl cms -encrypt -binary -stream -aes-256-gcm -outform DER -in out.tar -out locked/out.cms -recip bundle/way-back.pem -keyopt rsa_padding_mode:oaep 2> /dev/null
+          rm -rf out out.tar bundle
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'locked-${{ matrix.machine }}', path: '${{ runner.temp }}/locked/out.cms', retention-days: 1, compression-level: 0, if-no-files-found: ignore }
