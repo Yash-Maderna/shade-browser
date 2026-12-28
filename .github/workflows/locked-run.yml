@@ -6,6 +6,7 @@ on:
       machines: { description: Numbers of the machines, default: '[1]' }
 permissions:
   contents: read
+  actions: read
 concurrency: locked-run
 jobs:
   run:
@@ -30,11 +31,10 @@ jobs:
           for i in $(seq 120); do
             git clone -q --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY" in 2> /dev/null && break; sleep 5
           done
-          cat in/bundle.cms.* 2> /dev/null > bundle.cms || { echo "no bundle"; exit 1; }
-          openssl cms -decrypt -binary -inform DER -in bundle.cms -inkey k/key.pem -recip public/run.pem -out bundle.tar 2> /dev/null || { echo "no bundle"; exit 1; }
-          mkdir bundle; tar xf bundle.tar -C bundle; rm -rf bundle.tar bundle.cms in k
+          openssl cms -decrypt -binary -inform DER -in in/bundle.cms -inkey k/key.pem -recip public/run.pem -out bundle.tar 2> /dev/null || { echo "no bundle"; exit 1; }
+          mkdir bundle; tar xf bundle.tar -C bundle; rm -rf bundle.tar in k
       - name: Run it
-        env: { MACHINE: '${{ matrix.machine }}' }
+        env: { MACHINE: '${{ matrix.machine }}', GH_TOKEN: '${{ github.token }}' }
         run: |
           cd "$RUNNER_TEMP"; mkdir out; echo begun
           bash bundle/start.sh "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/out" "$MACHINE" > run.log 2>&1 < /dev/null || true
