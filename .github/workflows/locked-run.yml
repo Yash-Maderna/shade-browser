@@ -1,4 +1,4 @@
-# Runs a locked bundle on up to three machines. Started by hand only. Each key exists only on its machine and only for this run.
+# Runs a locked bundle on up to three machines. Several runs may go on side by side. Started by hand only. Each key exists only on its machine and only for this run.
 name: Locked run
 on:
   workflow_dispatch:
@@ -7,7 +7,6 @@ on:
 permissions:
   contents: read
   actions: read
-concurrency: locked-run
 jobs:
   run:
     name: machine ${{ matrix.machine }}
